@@ -65,7 +65,9 @@ class MotorPanel(Plugin):
         parser = argparse.ArgumentParser()
         parser.add_argument('--parameter-node', default='')
         parser.add_argument('--namespace', default=None)
+        parser.add_argument('--gazebo-ecat', action='store_true')
         args = parser.parse_args(context.argv())
+        self.gazebo_ecat = args.gazebo_ecat
         from .ros_names import resolve_namespace
         args.namespace = resolve_namespace(args.namespace)
         self.parameter_node = args.parameter_node or args.namespace.rstrip('/') + '/joint_goal_manager_node'
@@ -359,7 +361,7 @@ class MotorPanel(Plugin):
         if self.mode_clients[0].service_is_ready():
             return True
 
-        if self.mode.currentIndex() == 0:
+        if self.mode.currentIndex() == 0 or self.gazebo_ecat:
             return False
 
         from rclpy.action import get_action_server_names_and_types_by_node
@@ -387,7 +389,10 @@ class MotorPanel(Plugin):
         self.mode_pending = True
         trajectory_mode = self.mode.currentIndex() == 0
 
-        if self.mode_clients[0].service_is_ready():
+        if self.gazebo_ecat and not trajectory_mode:
+            self.mode_enabled(SetBool.Response(success=True,
+                message='Continuous mode selected. Start streaming to take control.'))
+        elif self.mode_clients[0].service_is_ready():
             self.note('Enabling trajectory generation…' if trajectory_mode else
                       'Disabling trajectory generation before direct commands…')
             self.later(self.mode_clients[0].call_async(SetBool.Request(data=trajectory_mode)),
@@ -410,17 +415,44 @@ class MotorPanel(Plugin):
     def toggle_stream(self):
         if self.streaming:
             self.stop_stream()
+            if self.gazebo_ecat:
+                self.request_stream_mode(True, self.mode_enabled)
             return
 
         if not self.stream.isEnabled() or not self.fresh() or not self.within_limits():
             return
 
+        if self.gazebo_ecat:
+            self.request_stream_mode(False, self.direct_mode_enabled)
+        else:
+            self.start_stream()
+
+    def request_stream_mode(self, trajectory_enabled, callback):
+        if not self.mode_clients[0].service_is_ready():
+            self.mode_ready = False
+            self.note('Trajectory mode service unavailable.')
+            self.refresh()
+            return
+        self.mode_pending = True
+        self.later(self.mode_clients[0].call_async(SetBool.Request(data=trajectory_enabled)), callback)
+        self.refresh()
+
+    def direct_mode_enabled(self, response):
+        self.mode_pending = False
+        self.mode_ready = response.success
+        if response.success and self.fresh() and self.within_limits():
+            self.start_stream()
+        else:
+            self.note(response.message if not response.success else
+                      'Continuous commands did not start: joint feedback is stale or outside limits.')
+
+    def start_stream(self):
         self.stream_indices = self.selected_indices()
         self.references = list(self.values)
         self.last_stream = time.monotonic()
         self.streaming = True
         self.stream_timer.start()
-        self.note('Continuous commands started at 20 Hz for selected joints; velocity-limited position references.')
+        self.note('Continuous commands started for selected joints with velocity-limited position references.')
         self.refresh()
 
     def stop_stream(self, reason='Continuous commands stopped. No motor STOP sent.'):

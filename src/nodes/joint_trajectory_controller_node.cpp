@@ -7,7 +7,9 @@
 #include <std_srvs/srv/set_bool.hpp>
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <set>
+#include <sstream>
 
 namespace advrf_ros2_motors_controller
 {
@@ -21,6 +23,9 @@ public:
   JointTrajectoryController() : Node("joint_trajectory_controller_node")
   {
     config_ = ControllerConfig::declare(*this, false);
+    rcl_interfaces::msg::ParameterDescriptor startup;
+    startup.read_only = true;
+    simulation_ = declare_parameter("gazebo_ecat", false, startup);
     enabled_ = declare_parameter("command_enabled", true);
     enable_service_ = create_service<std_srvs::srv::SetBool>(
         "set_trajectory_enabled",
@@ -33,11 +38,33 @@ public:
             response->message = "Cancel the active trajectory before changing command mode";
             return;
           }
+          const bool take_hold = simulation_ && request->data && !enabled_;
+          if (take_hold)
+          {
+            try
+            {
+              if (!fresh())
+                throw std::invalid_argument("No fresh complete joint feedback");
+              config_.check_indexed(actual_, canonical_indices_);
+            }
+            catch (const std::exception &error)
+            {
+              response->success = false;
+              response->message = std::string("Cannot hold simulated pose: ") + error.what();
+              return;
+            }
+            hold_ = actual_;
+            hold_.velocities.assign(config_.joints.size(), 0);
+            holding_ = true;
+          }
+          else if (!simulation_ || !request->data)
+          {
+            holding_ = false;
+          }
           enabled_ = request->data;
-          // Never resume a previous hold when returning from direct control.
-          holding_ = false;
           response->success = true;
-          response->message = enabled_ ? "Trajectory commands enabled" : "Trajectory commands disabled";
+          response->message = take_hold ? "Holding the measured simulated pose" :
+            (enabled_ ? "Trajectory commands enabled" : "Trajectory commands disabled");
         });
     canonical_indices_ = config_.joint_indices(config_.joints);
 
@@ -214,7 +241,7 @@ private:
     {
       if (actual_.positions[i] < config_.lower[i] || actual_.positions[i] > config_.upper[i])
       {
-        throw std::invalid_argument("Measured joint outside configured limits");
+        throw std::invalid_argument("Measured joint outside configured limits: " + config_.joints[i]);
       }
     }
   }
@@ -264,11 +291,17 @@ private:
     auto result = std::make_shared<Action::Result>();
     result->error_code = code;
     result->error_string = reason;
-    // Hold the last measured position if available; stale feedback: retain the last command.
-    if ((canceled || code != Action::Result::SUCCESSFUL) && fresh())
+    if (canceled || code != Action::Result::SUCCESSFUL)
     {
-      hold_ = actual_;
-      hold_.velocities.assign(config_.joints.size(), 0);
+      if (fresh())
+      {
+        hold_ = actual_;
+        hold_.velocities.assign(config_.joints.size(), 0);
+      }
+      else if (simulation_)
+      {
+        holding_ = false;
+      }
     }
 
     if (canceled)
@@ -305,12 +338,33 @@ private:
     }
     try
     {
+      const auto clock = now();
+      if ((simulation_ || active_) && clock < last_clock_)
+      {
+        if (active_)
+        {
+          finish(Action::Result::INVALID_GOAL, "ROS clock moved backwards");
+        }
+        if (simulation_)
+        {
+          holding_ = false;
+          have_state_ = false;
+        }
+        last_clock_ = clock;
+        return;
+      }
+      last_clock_ = clock;
+
       if (!active_)
       {
         if (holding_ && fresh())
         {
           config_.check_indexed(hold_, canonical_indices_);
           publish_reference(config_.joints, hold_);
+        }
+        else if (simulation_)
+        {
+          holding_ = false;
         }
 
         return;
@@ -328,17 +382,13 @@ private:
         return;
       }
 
-      const auto clock = now();
-      if (clock < last_clock_)
-      {
-        finish(Action::Result::INVALID_GOAL, "ROS clock moved backwards");
-        return;
-      }
-
-      last_clock_ = clock;
       const double elapsed = (clock - start_).seconds();
       if (elapsed < 0)
       {
+        if (simulation_)
+        {
+          publish_reference(config_.joints, hold_);
+        }
         return;
       }
 
@@ -368,7 +418,7 @@ private:
       config_.check_indexed(desired, goal_indices_); // Includes spline overshoot at every emitted sample.
       const auto measured = measured_in_goal_order();
       const bool ended = elapsed >= time(trajectory_.points.back());
-      bool reached = true;
+      std::optional<size_t> worst_joint;
       auto feedback = std::make_shared<Action::Feedback>();
       feedback->header.stamp = clock;
       feedback->joint_names = trajectory_.joint_names;
@@ -386,31 +436,47 @@ private:
           return;
         }
 
-        if (std::abs(error) > goal_[j])
+        if (std::abs(error) > goal_[j] &&
+            (!worst_joint || std::abs(error) > std::abs(feedback->error.positions[*worst_joint])))
         {
-          reached = false;
+          worst_joint = j;
         }
       }
 
       feedback->error.time_from_start = desired.time_from_start;
-      publish_reference(trajectory_.joint_names, desired);
-
-      // Maintain last emitted reference in canonical joint order.
-      hold_.positions.resize(config_.joints.size());
-      hold_.velocities.assign(config_.joints.size(), 0);
+      // Keep unplanned joints at the positions captured when the goal was accepted.
+      auto command = hold_;
       for (size_t j = 0; j < goal_indices_.size(); ++j)
       {
-        hold_.positions[goal_indices_[j]] = desired.positions[j];
+        command.positions[goal_indices_[j]] = desired.positions[j];
+        if (simulation_ && !desired.velocities.empty())
+        {
+          command.velocities[goal_indices_[j]] = desired.velocities[j];
+        }
       }
+      if (simulation_)
+      {
+        publish_reference(config_.joints, command);
+      }
+      else
+      {
+        publish_reference(trajectory_.joint_names, desired);
+      }
+      hold_.positions = std::move(command.positions);
 
       active_->publish_feedback(feedback);
-      if (ended && reached)
+      if (ended && !worst_joint)
       {
         finish(Action::Result::SUCCESSFUL, "Goal reached");
       }
       else if (ended && elapsed > time(trajectory_.points.back()) + goal_time_)
       {
-        finish(Action::Result::GOAL_TOLERANCE_VIOLATED, "Goal convergence timeout");
+        const auto joint = *worst_joint;
+        std::ostringstream reason;
+        reason << "Goal convergence timeout for " << trajectory_.joint_names[joint]
+               << " (desired " << desired.positions[joint] << ", measured "
+               << measured.positions[joint] << ", tolerance " << goal_[joint] << ')';
+        finish(Action::Result::GOAL_TOLERANCE_VIOLATED, reason.str());
       }
     }
     catch (const std::exception &e)
@@ -428,6 +494,7 @@ private:
   }
 
   bool enabled_ = true;
+  bool simulation_ = false;
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr enable_service_;
   ControllerConfig config_;
   std::vector<size_t> canonical_indices_;

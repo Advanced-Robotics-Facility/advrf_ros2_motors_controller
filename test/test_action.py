@@ -1,9 +1,10 @@
 """Integration test against a simulated motor transport, never a physical robot."""
 import os
-os.environ['ROS_DOMAIN_ID'] = '187'
+import sys
+GAZEBO_ECAT = '--gazebo-ecat' in sys.argv
+os.environ['ROS_DOMAIN_ID'] = '188' if GAZEBO_ECAT else '187'
 os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -35,6 +36,9 @@ class ActionTest(unittest.TestCase):
     path_tolerance: 0.5
     goal_tolerance: 0.005
     goal_time_tolerance: 0.15
+    gazebo_ecat: {str(GAZEBO_ECAT).lower()}
+    gazebo_stiffness: 500.0
+    gazebo_damping: 5.0
 ''')
             log = open(Path(tmp) / 'node.log', 'w+')
             rclpy.init()
@@ -124,6 +128,18 @@ class ActionTest(unittest.TestCase):
                                     for m in partial_commands for p_ecat_id, p_pos_ref in zip(m.ecat_id, m.pos_ref) if p_ecat_id == 7))
                 self.assertTrue(all(abs(p_pos_ref - 0.2) < 0.005
                                     for m in partial_commands for p_ecat_id, p_pos_ref in zip(m.ecat_id, m.pos_ref) if p_ecat_id == 2))
+                if GAZEBO_ECAT:
+                    moving = [m for m in partial_commands if abs(m.pos_ref[0] - 0.1) > 0.01]
+                    self.assertTrue(moving)
+                    for msg in moving:
+                        self.assertEqual(list(msg.ecat_id), [7, 2])
+                        self.assertAlmostEqual(msg.pos_ref[1], 0.2, places=5)
+                        self.assertEqual(msg.vel_ref[1], 0.0)
+                        self.assertEqual(list(msg.gain_0), [500.0, 500.0])
+                        self.assertEqual(list(msg.gain_1), [5.0, 5.0])
+                    handle = wait(client.send_goal_async(partial_goal(0.18)))
+                    self.assertTrue(handle.accepted)
+                    self.assertEqual(wait(handle.get_result_async()).status, GoalStatus.STATUS_SUCCEEDED)
                 self.assertTrue(mode.wait_for_service(timeout_sec=3))
                 endpoints = node.get_publishers_info_by_topic('tx/motors')
                 self.assertEqual([endpoint.node_name for endpoint in endpoints],
@@ -131,12 +147,26 @@ class ActionTest(unittest.TestCase):
                 self.assertTrue(wait(mode.call_async(SetBool.Request(data=False))).success)
                 spin(0.1)
                 count = len(upstream_commands)
+                pdo_count = len(received)
                 spin(0.15)
                 self.assertEqual(len(upstream_commands), count, 'Disabled trajectory hold published')
+                if GAZEBO_ECAT:
+                    self.assertEqual(len(received), pdo_count, 'Converter replayed stale commands')
                 self.assertFalse(wait(client.send_goal_async(goal(0.2))).accepted)
+                if GAZEBO_ECAT:
+                    positions[7] = 0.12
+                    spin(0.05)
                 self.assertTrue(wait(mode.call_async(SetBool.Request(data=True))).success)
                 spin(0.15)
-                self.assertEqual(len(upstream_commands), count, 'Old hold resumed after mode change')
+                if GAZEBO_ECAT:
+                    hold = upstream_commands[count:]
+                    self.assertTrue(hold, 'No hold published after handing back control')
+                    for message in hold:
+                        self.assertEqual(list(message.name), ['a', 'b'])
+                        self.assertAlmostEqual(message.position[0], 0.12, places=5)
+                        self.assertEqual(list(message.velocity), [0.0, 0.0])
+                else:
+                    self.assertEqual(len(upstream_commands), count, 'Old hold resumed after mode change')
                 self.assertFalse(wait(client.send_goal_async(goal(9))).accepted)
                 old = goal(0.2)
                 old.trajectory.header.stamp.sec = node.get_clock().now().seconds_nanoseconds()[0] - 1
@@ -157,12 +187,17 @@ class ActionTest(unittest.TestCase):
                 self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
                 self.assertEqual(result.result.error_code, -4)
                 self.assertFalse(wait(client.send_goal_async(goal(0.1))).accepted)
+                spin(0.1)
+                pdo_count = len(received)
                 enabled[0] = True
                 spin(0.2)
+                if GAZEBO_ECAT:
+                    self.assertEqual(len(received), pdo_count, 'Old hold resumed after feedback loss')
                 follow[0] = False
                 h = wait(client.send_goal_async(goal(0.25)))
                 result = wait(h.get_result_async())
                 self.assertEqual(result.result.error_code, -5)
+                self.assertIn('Goal convergence timeout for', result.result.error_string)
                 h = wait(client.send_goal_async(goal(1.0)))
                 result = wait(h.get_result_async())
                 self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)

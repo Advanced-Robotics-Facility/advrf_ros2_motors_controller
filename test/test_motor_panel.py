@@ -19,10 +19,12 @@ from std_srvs.srv import Trigger, SetBool
 from advrf_ros2_motors_controller.motor_panel import MotorPanel
 from advrf_ros2_motors_controller.panel_config import measured_positions
 
+GAZEBO_ECAT = os.environ.get('ADVRF_PANEL_TEST_GAZEBO') == '1'
 
 class PanelTest(unittest.TestCase):
     def test_direct_only_mode(self):
         panel = Mock()
+        panel.gazebo_ecat = False
         panel.mode.currentIndex.return_value = 1
         trajectory = Mock()
         trajectory.service_is_ready.return_value = False
@@ -79,7 +81,7 @@ class PanelTest(unittest.TestCase):
             rclpy.shutdown()
 
     def test_panel_with_fake_endpoints(self):
-        self.assertEqual(os.environ.get('ROS_DOMAIN_ID'), '218')
+        self.assertEqual(os.environ.get('ROS_DOMAIN_ID'), '219' if GAZEBO_ECAT else '218')
         app = QApplication.instance() or QApplication([])
         rclpy.init()
         ui = rclpy.create_node('panel_test_ui')
@@ -120,7 +122,8 @@ class PanelTest(unittest.TestCase):
         class Context(QObject):
             node = ui
             def argv(self):
-                return ['--parameter-node', '/panel_test_backend', '--namespace', namespace]
+                args = ['--parameter-node', '/panel_test_backend', '--namespace', namespace]
+                return args + (['--gazebo-ecat'] if GAZEBO_ECAT else [])
             def add_widget(self, widget):
                 widget.show()
         context = Context()
@@ -166,8 +169,7 @@ class PanelTest(unittest.TestCase):
             # Continuous mode only commands checked joints, with a velocity cap.
             panel.mode.setCurrentIndex(1)
             wait(lambda: panel.mode_ready and panel.stream.isEnabled())
-            self.assertEqual(mode_state, [False])
-            self.assertEqual(switches[-1:], [(0, False)])
+            self.assertEqual(mode_state, [GAZEBO_ECAT])
             for check in panel.checks[1:]:
                 check.setChecked(False)
             panel.rows[0][1].setValue(0.8)
@@ -175,6 +177,7 @@ class PanelTest(unittest.TestCase):
             panel.stream.click()
             self.assertFalse(panel.mode.isEnabled())
             wait(lambda: len(commands) >= 4)
+            self.assertEqual(switches[-1:], [(0, False)])
             for command in commands:
                 self.assertEqual(command.name, [names[0]])
                 self.assertGreater(command.position[0], 0.2)
@@ -186,6 +189,10 @@ class PanelTest(unittest.TestCase):
             panel.stream.click()
             self.assertFalse(panel.streaming)
             self.assertEqual(calls, [])  # Stopping stream does not send motor STOP.
+            if GAZEBO_ECAT:
+                wait(lambda: panel.mode_ready and panel.stream.isEnabled())
+                self.assertEqual(switches[-1:], [(0, True)])
+                self.assertEqual(panel.mode.currentIndex(), 1)
             # Returning to GoTo enables trajectory only after direct streaming stops.
             panel.mode.setCurrentIndex(0)
             wait(lambda: panel.mode_ready and panel.go.isEnabled())
@@ -203,6 +210,7 @@ class PanelTest(unittest.TestCase):
             fake.destroy_timer(timer)
             wait(lambda: not panel.streaming)
             self.assertFalse(panel.streaming)
+            self.assertEqual(switches[-1:], [(0, False)])  # Fault stops do not request hold.
             with self.assertRaises(ValueError):
                 measured_positions(['a', 'a'], [0., 0.], [('a', -1, 1)])
             self.assertIn('feedback missing', panel.motion_status.text())

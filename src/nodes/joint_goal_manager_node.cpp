@@ -62,9 +62,11 @@ public:
             {
               throw std::invalid_argument("No fresh complete joint feedback");
             }
-            if (!stationary_)
+            if (maximum_start_speed_ > start_velocity_tolerance_)
             {
-              throw std::invalid_argument("GoTo requires a stationary starting state");
+              throw std::invalid_argument("GoTo requires a stationary starting state: " +
+                config_.joints[fastest_joint_] + " speed " + std::to_string(maximum_start_speed_) +
+                " rad/s exceeds " + std::to_string(start_velocity_tolerance_) + " rad/s");
             }
 
             pending_ = plan_go_to(config_, positions_, goal->joint_names, goal->positions,
@@ -117,7 +119,8 @@ private:
 
     std::vector<double> positions;
     positions.reserve(config_.joints.size());
-    bool stationary = true;
+    double maximum_speed = 0.0;
+    std::size_t fastest_joint = 0;
     for (const auto &joint : config_.joints)
     {
       const auto it = std::find(message.name.begin(), message.name.end(), joint);
@@ -136,12 +139,18 @@ private:
         {
           return;
         }
-        stationary = stationary && std::abs(message.velocity[i]) <= start_velocity_tolerance_;
+        const double speed = std::abs(message.velocity[i]);
+        if (speed > maximum_speed)
+        {
+          maximum_speed = speed;
+          fastest_joint = positions.size();
+        }
       }
       positions.push_back(message.position[i]);
     }
     positions_ = std::move(positions);
-    stationary_ = stationary;
+    maximum_start_speed_ = maximum_speed;
+    fastest_joint_ = fastest_joint;
     received_ = Clock::now();
     have_state_ = true;
   }
@@ -299,7 +308,8 @@ private:
   double start_velocity_tolerance_;
   double execution_timeout_ = 0;
   bool have_state_ = false;
-  bool stationary_ = false;
+  double maximum_start_speed_ = 0.0;
+  std::size_t fastest_joint_ = 0;
   bool reserved_ = false;
   bool request_pending_ = false;
   bool cancel_requested_ = false;

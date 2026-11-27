@@ -81,8 +81,19 @@ if(BUILD_TESTING)
       "ROS_LOG_DIR=/tmp/advrf_panel_test_logs" "ROS_HOME=/tmp/advrf_panel_test_ros"
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     TIMEOUT 30)
+  ament_add_test(test_gazebo_motor_panel
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_motor_panel.py"
+    ENV "ADVRF_PANEL_TEST_GAZEBO=1" "ROS_DOMAIN_ID=219" "ROS_LOCALHOST_ONLY=1" "QT_QPA_PLATFORM=offscreen"
+      "ROS_LOG_DIR=/tmp/advrf_gazebo_panel_test_logs" "ROS_HOME=/tmp/advrf_gazebo_panel_test_ros"
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    TIMEOUT 30)
   ament_add_test(test_action
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_action.py" "$<TARGET_FILE:joint_trajectory_controller_node>" "$<TARGET_FILE:converter_tx_motor_node>"
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    TIMEOUT 40)
+  ament_add_test(test_gazebo_ecat_action
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_action.py"
+      "$<TARGET_FILE:joint_trajectory_controller_node>" "$<TARGET_FILE:converter_tx_motor_node>" --gazebo-ecat
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     TIMEOUT 40)
   ament_add_test(test_joint_command
